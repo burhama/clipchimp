@@ -2,7 +2,7 @@
 
 Snip. Edit. Save. For Windows.
 
-Open source. A totally 100% unique clipping app that nobody has ever thought of.
+Open source. A totally 100% unique video clipping app that nobody has ever thought of.
 
 ![ClipChimp and its toolbar](docs/hero.png)
 
@@ -18,7 +18,7 @@ Open source. A totally 100% unique clipping app that nobody has ever thought of.
 
 ### 3. Draw.
 
-![Step 3: the toolbar: pen, marker, eraser, box, circle, arrow, line, text, crop, undo, redo, colour, size](docs/step-3.gif)
+![Step 3: the toolbar: pen, marker, eraser, box, circle, arrow, line, text, crop, undo, redo, colour, size, record](docs/step-3.gif)
 
 ### 4. Scroll to zoom. Right-drag to move.
 
@@ -31,6 +31,10 @@ Open source. A totally 100% unique clipping app that nobody has ever thought of.
 ### 6. Click outside. Saved in **Pictures › ClipChimp** and copied.
 
 ![Step 6: click outside: saved and copied](docs/step-6.gif)
+
+### 7. Press record. Press again to stop.
+
+![Step 7: press record to make a video clip of the snip; press again to stop: saved and copied](docs/step-7.gif)
 
 **Esc** cancels.
 

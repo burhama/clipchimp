@@ -56,6 +56,8 @@ ZOOM_STEP = 1.25            # one wheel notch
 ZOOM_MIN, ZOOM_MAX = 0.2, 8.0
 ZOOM_MAX_PIXELS = 12_000_000  # the zoomed frame never grows past this many pixels (keeps every redraw quick)
 ZOOM_MIN_SIDE = 24          # nor shrinks below this many pixels a side
+RECORD_FPS = 30             # screen recording: frames a second (best effort; each frame is stamped with real time)
+WDA_NONE, WDA_EXCLUDEFROMCAPTURE = 0x00, 0x11
 
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
@@ -69,6 +71,8 @@ user32.UnhookWindowsHookEx.argtypes = (ctypes.c_void_p,)
 user32.SetWindowPos.argtypes = (wintypes.HWND, wintypes.HWND, ctypes.c_int,
                                 ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                 wintypes.UINT)
+user32.SetWindowDisplayAffinity.argtypes = (wintypes.HWND, wintypes.DWORD)
+user32.SetWindowDisplayAffinity.restype = wintypes.BOOL
 kernel32.GetModuleHandleW.restype = ctypes.c_void_p
 kernel32.CreateMutexW.restype = ctypes.c_void_p
 kernel32.ReleaseMutex.argtypes = (ctypes.c_void_p,)
@@ -157,14 +161,14 @@ def clips_directory() -> Path:
     return pictures_directory() / "ClipChimp"
 
 
-def unique_output_path() -> Path:
+def unique_output_path(suffix: str = ".png") -> Path:
     folder = clips_directory()
     folder.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
-    candidate = folder / f"ClipChimp_{stamp}.png"
+    candidate = folder / f"ClipChimp_{stamp}{suffix}"
     number = 2
     while candidate.exists():
-        candidate = folder / f"ClipChimp_{stamp}_{number}.png"
+        candidate = folder / f"ClipChimp_{stamp}_{number}{suffix}"
         number += 1
     return candidate
 
@@ -203,6 +207,141 @@ def set_image_clipboard(image: Image.Image, path: Path) -> None:
             last_error = exc
             time.sleep(0.05)
     raise RuntimeError("Could not open the Windows clipboard") from last_error
+
+
+def set_file_clipboard(path: Path) -> None:
+    """Copy a saved file the way Explorer copies one (CF_HDROP: paste it into a folder or a chat), plus its path
+    as text, as a snip carries its path."""
+    drop = struct.pack("<IiiII", 20, 0, 0, 0, 1) + (str(path) + "\0\0").encode("utf-16-le")   # DROPFILES, wide
+    last_error: Exception | None = None
+    for _ in range(10):
+        try:
+            win32clipboard.OpenClipboard()
+            try:
+                win32clipboard.EmptyClipboard()
+                win32clipboard.SetClipboardData(win32con.CF_HDROP, drop)
+                win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, str(path))
+            finally:
+                win32clipboard.CloseClipboard()
+            return
+        except Exception as exc:
+            last_error = exc
+            time.sleep(0.05)
+    raise RuntimeError("Could not open the Windows clipboard") from last_error
+
+
+def exclude_from_capture(window: tk.Misc, excluded: bool) -> bool:
+    """Keep one of ClipChimp's own windows out of every screen grab (Windows 10 2004+), or let it back in."""
+    try:
+        ok = bool(user32.SetWindowDisplayAffinity(native_toplevel(window),
+                                                  WDA_EXCLUDEFROMCAPTURE if excluded else WDA_NONE))
+    except Exception:
+        ok = False
+    if not ok:
+        logging.warning("SetWindowDisplayAffinity(%s) refused", excluded)
+    return ok
+
+
+class ScreenRecorder(threading.Thread):
+    """Records one rectangle of the live screen to an .mp4 (H.264, no sound) until stopped. It grabs and encodes
+    on its own thread, straight into a file: nothing piles up in memory and Tk never waits for it."""
+
+    def __init__(self, rect: Rect, path: Path):
+        super().__init__(name="ClipChimpRecorder", daemon=True)
+        left, top, right, bottom = rect
+        # H.264 in yuv420p needs even sides: drop the odd last column / row (never add pixels that are not there)
+        self.rect: Rect = (left, top, left + (right - left) // 2 * 2, top + (bottom - top) // 2 * 2)
+        self.path = path
+        self.stop_event = threading.Event()
+        self.error: Exception | None = None
+        self.frames = 0
+        self.codec: str | None = None
+
+    def open_encoder(self, codec: str):
+        import av
+        from fractions import Fraction
+        width, height = self.rect[2] - self.rect[0], self.rect[3] - self.rect[1]
+        container = av.open(str(self.path), "w", format="mp4")
+        try:
+            stream = container.add_stream(codec, rate=RECORD_FPS)
+            stream.width, stream.height, stream.pix_fmt = width, height, "yuv420p"
+            stream.codec_context.time_base = Fraction(1, 1000)        # stamps are real milliseconds
+            if codec == "libx264":
+                stream.options = {"preset": "ultrafast"}
+            else:   # Media Foundation ignores a bit rate here; its quality mode keeps moving edges clean
+                stream.options = {"rate_control": "quality", "quality": "100"}
+        except Exception:
+            container.close()
+            raise
+        return container, stream
+
+    def start_encoder(self, frame):
+        """Windows' own H.264 encoder first (Media Foundation); libx264 if this PC's refuses."""
+        for codec in ("h264_mf", "libx264"):
+            container = None
+            try:
+                container, stream = self.open_encoder(codec)
+                container.mux(stream.encode(frame))
+                self.codec = codec
+                return container, stream
+            except Exception:
+                logging.warning("encoder %s refused", codec, exc_info=True)
+                if container is not None:
+                    try: container.close()
+                    except Exception: pass
+                try: self.path.unlink()
+                except OSError: pass
+        raise RuntimeError("No H.264 encoder could start")
+
+    def run(self) -> None:
+        import av
+        from fractions import Fraction
+        import win32ui
+        left, top, right, bottom = self.rect
+        width, height = right - left, bottom - top
+        screen_dc = win32gui.GetDC(0)
+        source = win32ui.CreateDCFromHandle(screen_dc)
+        memory = source.CreateCompatibleDC()
+        bitmap = win32ui.CreateBitmap()
+        bitmap.CreateCompatibleBitmap(source, width, height)
+        memory.SelectObject(bitmap)
+        container = stream = None
+        try:
+            start, last = time.monotonic(), -1
+            while True:
+                now = time.monotonic()
+                memory.BitBlt((0, 0), (width, height), source, (left, top), win32con.SRCCOPY)   # this region only
+                image = Image.frombuffer("RGB", (width, height), bitmap.GetBitmapBits(True), "raw", "BGRX", 0, 1)
+                frame = av.VideoFrame.from_image(image)
+                frame.pts = last = max(last + 1, int((now - start) * 1000))
+                frame.time_base = Fraction(1, 1000)
+                if container is None:
+                    container, stream = self.start_encoder(frame)
+                else:
+                    container.mux(stream.encode(frame))
+                self.frames += 1
+                if self.stop_event.wait(max(0.0, start + self.frames / RECORD_FPS - time.monotonic())):
+                    break
+            container.mux(stream.encode(None))                          # flush what the encoder still holds
+        except Exception as exc:
+            self.error = exc
+            logging.exception("recording failed")
+        finally:
+            if container is not None:
+                try: container.close()
+                except Exception as exc:
+                    self.error = self.error or exc
+            win32gui.DeleteObject(bitmap.GetHandle())
+            memory.DeleteDC(); source.DeleteDC()
+            win32gui.ReleaseDC(0, screen_dc)
+
+    def stop(self, timeout: float = 15.0) -> bool:
+        """Stop and close the file. True when a whole, playable file is on disk."""
+        self.stop_event.set()
+        self.join(timeout)
+        if self.is_alive():
+            self.error = self.error or RuntimeError("The recording did not stop in time")
+        return self.error is None and self.frames > 0 and self.path.exists()
 
 
 class MOUSEINPUT(ctypes.Structure):
@@ -449,13 +588,13 @@ def windows_theme() -> dict[str, str]:
 TOOLBAR_DARK = {"bar": "#121418", "border": "#262930", "ink": "#f2f2f0", "hover": "#23262d",
                 "press": "#2c3038", "chosen": "#3d7bf2", "chosen_ink": "#ffffff", "divider": "#262930",
                 "ring": "#f2f2f0", "track": "#2c3038", "fill": "#3d7bf2", "knob": "#ffffff",
-                "knob_edge": "#121418"}
+                "knob_edge": "#121418", "recording": "#e5484d"}
 TOOLBAR_LIGHT = {"bar": "#ffffff", "border": "#d9dbe0", "ink": "#15171b", "hover": "#eef0f3",
                  "press": "#e3e6ea", "chosen": "#2f6ae6", "chosen_ink": "#ffffff", "divider": "#e3e5e9",
                  "ring": "#15171b", "track": "#e3e6ea", "fill": "#2f6ae6", "knob": "#ffffff",
-                 "knob_edge": "#9ea3ab"}
+                 "knob_edge": "#9ea3ab", "recording": "#dc3035"}
 TOOLBAR_GROUPS = (("pen", "highlighter", "eraser"), ("rect", "ellipse", "arrow", "line"), ("text", "crop"),
-                  ("undo", "redo"), ("colour", "size"))
+                  ("undo", "redo"), ("colour", "size"), ("record",))
 TB_BUTTON, TB_GAP, TB_PAD, TB_GROUP_GAP = 44, 4, 8, 14     # button, gap inside a group, edge, gap between groups
 TB_RADIUS, TB_TILE_RADIUS, TB_ICON = 14, 10, 22
 TB_SWATCH, TB_SLIDER, TB_TRACK, TB_KNOB = 22, 90, 6, 16     # colour square; size slider length, track, knob
@@ -488,6 +627,8 @@ def fallback_icon(name: str, colour: str) -> Image.Image:
             draw.arc((5, 6, 20, 20), 190, 530, fill=c, width=w); draw.line((4, 10, 8, 5, 10, 11), fill=c, width=w)
         else:
             draw.arc((4, 6, 19, 20), 10, 350, fill=c, width=w); draw.line((20, 10, 16, 5, 14, 11), fill=c, width=w)
+    elif name == "record":
+        draw.ellipse((3, 3, 21, 21), outline=c, width=w); draw.ellipse((8, 8, 16, 16), fill=c)
     return image
 
 
@@ -606,8 +747,11 @@ class FrameAnnotator:
 
     def __init__(self, owner: tk.Tk, image: Image.Image, screen_rect: Rect,
                  outline: DottedOutline, on_finish, on_cancel,
-                 clickaway_control, regions_changed, automated: bool = False):
+                 clickaway_control, regions_changed, automated: bool = False, on_record=None):
         self.owner = owner
+        self.on_record = on_record               # on_record(recorder, keep): a recording has stopped
+        self.recorder: ScreenRecorder | None = None
+        self.excluded: list[tk.Misc] = []        # our windows kept out of screen grabs while recording
         self.base = image.convert("RGBA")
         self.layer = Image.new("RGBA", self.base.size, (0, 0, 0, 0))
         # The image is the source of truth; the frame shows it at `zoom` with its top-left at `origin`.
@@ -722,6 +866,8 @@ class FrameAnnotator:
             tile = theme["press"] if self.tb_press == name else theme["hover"] if self.tb_hover == name else None
             if chosen:
                 tile = theme["press"] if self.tb_press == name else theme["chosen"]
+            if name == "record" and self.recorder:
+                tile = theme["recording"]                # recording: a red tile until pressed again
             if tile and name != "size" and not self.toolbar_inert(name):
                 d.rounded_rectangle((x0, y0, x1 - 1, y1 - 1), TB_TILE_RADIUS * R, fill=tile)
             if name == "colour" and self.toolbar_inert(name):
@@ -745,7 +891,7 @@ class FrameAnnotator:
         for name, (x0, y0, x1, y1) in self.toolbar_items.items():
             if name == "size" or (name == "colour" and not self.toolbar_inert(name)):
                 continue
-            ink = theme["chosen_ink"] if name == self.tool else theme["ink"]
+            ink = theme["chosen_ink"] if name == self.tool or (name == "record" and self.recorder) else theme["ink"]
             icon = load_icon("eraser" if name == "colour" else name, ink, TB_ICON)
             img.alpha_composite(icon, (int((x0 + x1 - icon.width) / 2), int((y0 + y1 - icon.height) / 2)))
         return img
@@ -763,6 +909,8 @@ class FrameAnnotator:
     def toolbar_hit(self, x: int, y: int) -> str | None:
         for name, (x0, y0, x1, y1) in self.toolbar_items.items():
             if x0 <= x < x1 and y0 <= y < y1:
+                if self.recorder and name != "record":
+                    return None                  # while recording only the record button answers
                 return None if self.toolbar_inert(name) else name
         return None
 
@@ -793,7 +941,8 @@ class FrameAnnotator:
         if name == "size":
             self.tb_drag = True; self.set_size_from(event.x)
         self.draw_toolbar()
-        if name == "undo": self.undo()
+        if name == "record": self.toggle_record()   # an action, never the chosen tool
+        elif name == "undo": self.undo()
         elif name == "redo": self.redo()
         elif name == "colour":
             self.choose_color()
@@ -858,7 +1007,8 @@ class FrameAnnotator:
 
     def place_all(self) -> None:
         view = self.view_rect()
-        place_window(self.frame, view, activate=True)
+        if not self.recorder:                    # while recording the live screen shows through: no frame
+            place_window(self.frame, view, activate=True)
         toolbar_rect = self.toolbar_rect()
         place_window(self.toolbar, toolbar_rect)
         self.outline.show(view)
@@ -889,6 +1039,8 @@ class FrameAnnotator:
         self.place_all(); self.refresh()
 
     def undo(self) -> None:
+        if self.recorder:
+            return
         if self.placing:                         # the floating text is not placed yet: undo just drops it
             self.placing = None; self.refresh(); return
         if self.history:
@@ -896,7 +1048,7 @@ class FrameAnnotator:
             self.restore(self.history.pop())
 
     def redo(self) -> None:
-        if self.future and not self.placing:
+        if self.future and not self.placing and not self.recorder:
             self.history.append(self.state())
             self.restore(self.future.pop())
 
@@ -986,7 +1138,9 @@ class FrameAnnotator:
         self.draw_overlays()
 
     def escape(self) -> None:
-        if self.placing:
+        if self.recorder:                        # Esc while recording: stop and throw the recording away
+            self.stop_recording(keep=False)
+        elif self.placing:
             self.placing = None; self.refresh()          # only the floating text goes; the clip stays open
         else:
             self.cancel()
@@ -1009,7 +1163,7 @@ class FrameAnnotator:
         return min(1.0, low), max(1.0, high)
 
     def wheel(self, event) -> None:
-        if self.start or self.moving or not event.delta:
+        if self.start or self.moving or not event.delta or self.recorder:
             return
         low, high = self.zoom_limits()
         new = min(high, max(low, self.zoom * ZOOM_STEP ** (event.delta / 120)))
@@ -1025,7 +1179,7 @@ class FrameAnnotator:
         self.place_all(); self.refresh()
 
     def begin_frame_move(self, event) -> None:
-        if self.start:
+        if self.start or self.recorder:
             return
         self.moving = (event.x_root, event.y_root, self.origin)
         self.canvas.configure(cursor="fleur")
@@ -1162,7 +1316,68 @@ class FrameAnnotator:
         self.refresh()
         self.frame.after(350, self.finish)
 
+    # ---------- recording: the live screen inside the snip's region, to an .mp4 ----------
+    def toggle_record(self) -> None:
+        if self.recorder:
+            self.stop_recording(keep=True)
+        else:
+            self.start_recording()
+
+    def start_recording(self) -> None:
+        if self.placing:
+            self.drop_text()
+        vx0, vy0, vx1, vy1 = virtual_screen()
+        left, top, right, bottom = self.view_rect()
+        region = (max(left, vx0), max(top, vy0), min(right, vx1), min(bottom, vy1))
+        # the toolbar, the frame and the dotted outline stay on screen but out of the video
+        self.excluded = [w for w in (self.toolbar, self.frame, self.outline.window) if exclude_from_capture(w, True)]
+        if self.outline.window not in self.excluded:      # its inner dash lies on the region's edge pixels
+            region = (region[0] + 1, region[1] + 1, region[2] - 1, region[3] - 1)
+        if region[2] - region[0] < 2 or region[3] - region[1] < 2:
+            self.end_exclusion(); return
+        folder = clips_directory()
+        folder.mkdir(parents=True, exist_ok=True)
+        recorder = ScreenRecorder(region, folder / f".ClipChimp_recording_{os.getpid()}.mp4.part")
+        self.recorder = recorder
+        self.frame.withdraw()                    # the frozen snip goes; what is recorded is what the owner sees
+        self.owner.update_idletasks()
+        try:
+            ctypes.windll.dwmapi.DwmFlush()      # let the screen show the region without the frame first
+        except Exception:
+            pass
+        recorder.start()
+        self.draw_toolbar()
+        self.toolbar.focus_force()               # so Esc reaches ClipChimp
+
+    def stop_recording(self, keep: bool) -> None:
+        """Record pressed again or a click away: keep=True saves. Esc: keep=False throws it away."""
+        recorder, self.recorder = self.recorder, None
+        if not recorder:
+            return
+        recorder.stop()
+        self.end_exclusion()
+        if self.on_record:
+            self.on_record(recorder, keep)
+        else:
+            recorder.path.unlink(missing_ok=True)
+            self.frame.deiconify(); self.place_all(); self.draw_toolbar()
+
+    def abandon_recording(self) -> None:
+        recorder, self.recorder = self.recorder, None
+        if recorder:
+            recorder.stop(5.0)
+            self.end_exclusion()
+            try: recorder.path.unlink(missing_ok=True)
+            except OSError: pass
+
+    def end_exclusion(self) -> None:
+        for window in self.excluded:
+            exclude_from_capture(window, False)
+        self.excluded = []
+
     def finish(self) -> None:
+        if self.recorder:                        # a click away while recording saves the recording, no picture
+            self.stop_recording(keep=True); return
         self.drop_text()                         # a floating text is saved where it floats, never lost
         self.on_finish(self.composite())
 
@@ -1170,6 +1385,7 @@ class FrameAnnotator:
         self.on_cancel()
 
     def destroy(self) -> None:
+        self.abandon_recording()
         self.frame.destroy(); self.toolbar.destroy()
 
 
@@ -1373,7 +1589,7 @@ class ClipChimpApp:
     def open_annotator(self, image: Image.Image, rect: Rect) -> None:
         self.annotator = FrameAnnotator(
             self.root, image, rect, self.outline, self.finish, self.cancel,
-            self.suspend_clickaway, self.update_regions, self.selftest)
+            self.suspend_clickaway, self.update_regions, self.selftest, self.finish_recording)
 
     def update_regions(self, frame: Rect, toolbar: Rect) -> None:
         if self.hook: self.hook.set_annotation_regions(frame, toolbar)
@@ -1393,6 +1609,24 @@ class ClipChimpApp:
                 logging.debug("saved %s", path)
         except Exception as exc:
             self.report_error(exc)
+        self.close_annotation()
+
+    def finish_recording(self, recorder: ScreenRecorder, keep: bool) -> None:
+        """Record pressed again or a click away: the .mp4 is saved beside the snips and copied as a file.
+        Esc: it is thrown away and the clipboard is left alone."""
+        try:
+            if keep:
+                if recorder.error or not recorder.frames or not recorder.path.exists():
+                    raise RuntimeError(f"The recording could not be saved: {recorder.error}")
+                path = unique_output_path(".mp4")
+                os.replace(recorder.path, path)
+                set_file_clipboard(path)
+                logging.debug("saved %s (%s, %d frames)", path, recorder.codec, recorder.frames)
+        except Exception as exc:
+            self.report_error(exc)
+        finally:
+            try: recorder.path.unlink(missing_ok=True)      # after a save nothing is left there
+            except OSError: pass
         self.close_annotation()
 
     def cancel(self) -> None:
@@ -1418,6 +1652,7 @@ class ClipChimpApp:
     def run(self) -> None:
         try: self.root.mainloop()
         finally:
+            if self.annotator: self.annotator.abandon_recording()   # quit while recording: no half file left
             if self.hook: self.hook.stop()
             if self.tray: self.tray.stop()
 
