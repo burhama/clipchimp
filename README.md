@@ -36,7 +36,7 @@ Open source. A totally 100% unique video clipping app that nobody has ever thoug
 
 ![Step 7: press record to make a video clip of the snip; press again to stop: saved and copied](docs/step-7.gif)
 
-**Esc** cancels.
+**Esc** cancels. It also clears a stuck drag or an unfocused snip.
 
 ## Install
 

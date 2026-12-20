@@ -29,6 +29,7 @@
   "install.ps1": null,
   "installer/clipchimp.iss": null,
   "requirements.txt": null,
+  "test_capture.py": null,
   "tools/check_privacy.py": null,
   "tools/manifest.json": null
 }

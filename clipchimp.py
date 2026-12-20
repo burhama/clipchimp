@@ -28,6 +28,9 @@ import win32gui
 
 APP_NAME = "ClipChimp"
 DOUBLE_CLICK_SECONDS = 0.400
+DRAG_TIMEOUT = 30.0
+HOLD_TIMEOUT = 60.0
+OVERLAY_STALL_SECONDS = 10
 MUTEX_NAME = "Local\\ClipChimpCapture-0E2B49A7"
 LOG_PATH = Path(tempfile.gettempdir()) / "clipchimp.log"
 DEBUG = bool(os.environ.get("CLIPCHIMP_DEBUG"))
@@ -38,6 +41,7 @@ WH_MOUSE_LL = 14
 HC_ACTION = 0
 WM_MOUSEMOVE = 0x0200
 WM_LBUTTONDOWN = 0x0201
+WM_RBUTTONDOWN = 0x0204
 WM_MBUTTONDOWN = 0x0207
 WM_MBUTTONUP = 0x0208
 LLMHF_INJECTED = 0x00000001
@@ -372,17 +376,23 @@ class HookThread(threading.Thread):
         self.lock = threading.Lock()
         self.failure = threading.Event()
         self.finalize_event = threading.Event()
-        self.first_down = 0.0
+        self.first_down: float | None = None
         self.first_up = False
+        self.replaying_hold = False
+        self.release_pending = False
+        self.held_since: float | None = None
+        self.wake = threading.Event()
+        self.stopping = False
         self.dragging = False
+        self.drag_started = 0.0
         self.drag_anchor: Point | None = None
         self.drag_current: Point | None = None
         self.drag_revision = 0
         self.completed_rect: Rect | None = None
-        self.annotation_active = False
+        self.busy = False  # Includes capture delay, editor, dialogs and click-away completion.
+        self.suspended = False
         self.frame_rect: Rect | None = None
         self.toolbar_rect: Rect | None = None
-        self.timer: threading.Timer | None = None
         self.paused = threading.Event()          # set from the tray: middle clicks pass straight through
         prototype = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int,
                                       wintypes.WPARAM, wintypes.LPARAM)
@@ -397,6 +407,8 @@ class HookThread(threading.Thread):
             self.failure.set()
             return
         logging.debug("mouse hook installed: %#x", self.hook)
+        worker = threading.Thread(target=self.service, name="ClipChimpReplay", daemon=True)
+        worker.start()
         try:
             message = wintypes.MSG()
             while True:
@@ -413,86 +425,161 @@ class HookThread(threading.Thread):
         finally:
             if self.hook:
                 user32.UnhookWindowsHookEx(self.hook)
+            self.stop()
+            worker.join(1)
 
     def callback(self, code, wparam, lparam):
-        if code != HC_ACTION:
-            return user32.CallNextHookEx(self.hook, code, wparam, lparam)
-        info = ctypes.cast(lparam, ctypes.POINTER(self.MSLLHOOKSTRUCT)).contents
-        injected = bool(info.flags & LLMHF_INJECTED)
-        # Replayed single clicks always bypass recognition, even in diagnostic mode.
-        if injected and int(info.dwExtraInfo or 0) == REPLAY_TAG:
-            return user32.CallNextHookEx(self.hook, code, wparam, lparam)
-        if injected and not ACCEPT_INJECTED:
-            return user32.CallNextHookEx(self.hook, code, wparam, lparam)
-        point = (info.pt.x, info.pt.y)
-        now = time.monotonic()
-        with self.lock:
-            if wparam == WM_LBUTTONDOWN and self.annotation_active:
-                if not point_in_rect(point, self.frame_rect) and not point_in_rect(point, self.toolbar_rect):
-                    logging.debug("click-away point=%s frame=%s toolbar=%s",
-                                  point, self.frame_rect, self.toolbar_rect)
-                    self.annotation_active = False
-                    self.finalize_event.set()
-                    return 1
-            if wparam == WM_MOUSEMOVE and self.dragging:
-                self.drag_current = point
-                self.drag_revision += 1
-                return user32.CallNextHookEx(self.hook, code, wparam, lparam)
-            if wparam == WM_MBUTTONDOWN:
-                if self.annotation_active or self.paused.is_set():
-                    return user32.CallNextHookEx(self.hook, code, wparam, lparam)
-                if self.first_down and now - self.first_down <= DOUBLE_CLICK_SECONDS:
-                    if self.timer:
-                        self.timer.cancel()
-                    self.first_down = 0.0
-                    self.first_up = False
-                    self.dragging = True
-                    self.drag_anchor = self.drag_current = point
-                    self.drag_revision += 1
-                    logging.debug("drag anchor 1: %s", point)
-                    return 1
-                self.first_down = now
-                self.first_up = False
-                if self.timer:
-                    self.timer.cancel()
-                self.timer = threading.Timer(DOUBLE_CLICK_SECONDS, self.replay_single)
-                self.timer.daemon = True
-                self.timer.start()
-                return 1
-            if wparam == WM_MBUTTONUP:
-                if self.dragging:
-                    self.dragging = False
-                    self.drag_current = point
-                    self.completed_rect = normalize_rect(self.drag_anchor, point)
-                    self.drag_revision += 1
-                    logging.debug("drag anchor 2: %s rect=%s", point, self.completed_rect)
-                    return 1
-                if self.first_down:
-                    self.first_up = True
-                    return 1
+        # Never call another hook or inject input with our state lock held.
+        try:
+            if code == HC_ACTION and (wparam in (WM_MBUTTONDOWN, WM_MBUTTONUP, WM_LBUTTONDOWN, WM_RBUTTONDOWN)
+                                      or (wparam == WM_MOUSEMOVE and self.dragging)):
+                info = ctypes.cast(lparam, ctypes.POINTER(self.MSLLHOOKSTRUCT)).contents
+                if not info.flags & LLMHF_INJECTED or (ACCEPT_INJECTED and info.dwExtraInfo != REPLAY_TAG):
+                    with self.lock:
+                        if self.consume(wparam, (info.pt.x, info.pt.y), time.monotonic()):
+                            return 1
+        except Exception:
+            self.failure.set()  # A failing hook must let the original event through.
         return user32.CallNextHookEx(self.hook, code, wparam, lparam)
 
-    def replay_single(self) -> None:
+    def reset_gesture(self) -> None:
+        self.first_down, self.first_up = None, False
+        if self.dragging:
+            self.dragging = False
+            self.drag_anchor = self.drag_current = None
+            self.drag_revision += 1
+
+    def consume(self, message: int, point: Point, now: float) -> bool:
+        """Called with the lock held. Only a complete tap can arm the second press."""
+        if message == WM_MBUTTONUP:
+            if self.replaying_hold:
+                # The hardware release can arrive *before* SendInput delivers our down.
+                self.release_pending = True
+                return True
+            if self.held_since is not None:
+                self.held_since = None
+                self.release_pending = False
+                return False
+        if self.stopping or self.failure.is_set():
+            return False
+        if self.paused.is_set() or (self.dragging and now - self.drag_started >= DRAG_TIMEOUT):
+            self.reset_gesture()
+        if self.busy:
+            if (message == WM_LBUTTONDOWN and self.frame_rect and not self.suspended
+                    and not self.finalize_event.is_set() and not point_in_rect(point, self.frame_rect)
+                    and not point_in_rect(point, self.toolbar_rect)):
+                self.finalize_event.set()
+                return True
+            return False
+        if self.paused.is_set():
+            return False
+        if self.dragging:
+            if message == WM_MOUSEMOVE:
+                self.drag_current = point
+                self.drag_revision += 1
+            elif message == WM_MBUTTONUP:
+                rect = normalize_rect(self.drag_anchor, point)
+                self.reset_gesture()
+                if rect[2] - rect[0] >= 4 and rect[3] - rect[1] >= 4:
+                    self.completed_rect = rect
+                    self.busy = True
+                return True
+            else:  # A new press interrupts a lost release. Never eat a left or right click.
+                self.reset_gesture()
+            return False
+        if message == WM_MBUTTONDOWN:
+            if self.replaying_hold or self.held_since is not None:
+                return False
+            if self.first_down is not None:
+                if not self.first_up:
+                    return True  # contact bounce
+                if now - self.first_down <= DOUBLE_CLICK_SECONDS:
+                    self.reset_gesture()
+                    self.dragging = True
+                    self.drag_started = now
+                    self.drag_anchor = self.drag_current = point
+                    self.drag_revision += 1
+                    return True
+                # The replay worker is late. Don't turn two separate clicks into a capture.
+                self.wake.set()
+                return False
+            self.first_down = now
+            self.wake.set()
+            return True
+        if message == WM_MBUTTONUP and self.first_down is not None and not self.first_up:
+            self.first_up = True
+            return True
+        return False
+
+    @staticmethod
+    def send_middle(*flags: int) -> int:
+        inputs = (INPUT * len(flags))()
+        for item, flag in zip(inputs, flags):
+            item.type = INPUT_MOUSE
+            item.mi.dwFlags = flag
+            item.mi.dwExtraInfo = REPLAY_TAG
+        return user32.SendInput(len(flags), ctypes.byref(inputs), ctypes.sizeof(INPUT))
+
+    def service(self) -> None:
+        # One worker owns replay. No cancelled timer can fire against a later tap.
+        try:
+            while True:
+                self.wake.clear()
+                delay = self.service_once(time.monotonic())
+                if delay is None:
+                    return
+                self.wake.wait(delay)
+        except Exception:
+            self.failure.set()
+            logging.exception("Middle button replay failed")
+
+    def service_once(self, now: float) -> float | None:
         with self.lock:
-            if not self.first_down:
-                return
-            was_released = self.first_up
-            self.first_down = 0.0
-            self.first_up = False
-        inputs = (INPUT * 2)()
-        inputs[0].type = INPUT_MOUSE
-        inputs[0].mi.dwFlags = MOUSEEVENTF_MIDDLEDOWN
-        inputs[0].mi.dwExtraInfo = REPLAY_TAG
-        count = 1
-        if was_released:
-            inputs[1].type = INPUT_MOUSE
-            inputs[1].mi.dwFlags = MOUSEEVENTF_MIDDLEUP
-            inputs[1].mi.dwExtraInfo = REPLAY_TAG
-            count = 2
-        user32.SendInput(count, ctypes.byref(inputs), ctypes.sizeof(INPUT))
+            if self.stopping or self.paused.is_set():
+                self.reset_gesture()
+            if self.held_since is not None:
+                remaining = self.held_since + HOLD_TIMEOUT - now
+                if remaining > 0 and not (self.stopping or self.paused.is_set() or self.release_pending):
+                    return min(remaining, 1.0)
+                self.held_since = None
+                flags = (MOUSEEVENTF_MIDDLEUP,)
+            elif self.stopping:
+                return None
+            elif self.first_down is None:
+                return 1.0
+            else:
+                remaining = self.first_down + DOUBLE_CLICK_SECONDS - now
+                if remaining > 0:
+                    return remaining
+                self.replaying_hold = not self.first_up
+                flags = (MOUSEEVENTF_MIDDLEDOWN,) if self.replaying_hold else (
+                    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP)
+                self.reset_gesture()
+        sent = self.send_middle(*flags)
+        with self.lock:
+            release = sent == 1 and len(flags) == 2  # partial insertion
+            if self.replaying_hold and sent:
+                release = self.release_pending or self.stopping or self.paused.is_set()
+                if not release:
+                    self.held_since = now
+            self.replaying_hold = self.release_pending = False
+        if release or (not sent and flags == (MOUSEEVENTF_MIDDLEUP,)):
+            if not self.send_middle(MOUSEEVENTF_MIDDLEUP):
+                logging.error("Could not release the replayed middle button")
+        return 0.0
+
+    def cancel_gesture(self) -> None:
+        with self.lock:
+            self.reset_gesture()
+            if self.replaying_hold or self.held_since is not None:
+                self.release_pending = True
+                self.wake.set()
 
     def drag_snapshot(self) -> tuple[int, Point | None, Point | None, bool]:
         with self.lock:
+            if self.paused.is_set() or (
+                    self.dragging and time.monotonic() - self.drag_started >= DRAG_TIMEOUT):
+                self.reset_gesture()
             return self.drag_revision, self.drag_anchor, self.drag_current, self.dragging
 
     def pop_completed(self) -> Rect | None:
@@ -505,16 +592,21 @@ class HookThread(threading.Thread):
         with self.lock:
             self.frame_rect = frame
             self.toolbar_rect = toolbar
-            self.annotation_active = enabled and frame is not None
+            self.busy = enabled and frame is not None
+            if not self.busy:
+                self.suspended = False
+                self.completed_rect = None
+                self.finalize_event.clear()
+                self.reset_gesture()
 
     def suspend_clickaway(self, suspended: bool) -> None:
         with self.lock:
-            self.annotation_active = not suspended and self.frame_rect is not None
+            self.suspended = suspended
 
     def stop(self) -> None:
         with self.lock:
-            if self.timer:
-                self.timer.cancel()
+            self.stopping = True
+            self.wake.set()
         if self.thread_id:
             user32.PostThreadMessageW(self.thread_id, 0x0012, 0, 0)
 
@@ -1385,8 +1477,14 @@ class FrameAnnotator:
         self.on_cancel()
 
     def destroy(self) -> None:
-        self.abandon_recording()
-        self.frame.destroy(); self.toolbar.destroy()
+        try:
+            self.abandon_recording()
+        finally:
+            for window in (self.frame, self.toolbar):
+                try:
+                    window.destroy()
+                except tk.TclError:
+                    logging.exception("Could not destroy editor window")
 
 
 def settings() -> dict:
@@ -1510,6 +1608,26 @@ class Tray(threading.Thread):
             win32gui.PostMessage(self.hwnd, win32con.WM_CLOSE, 0, 0)
 
 
+class OverlayWatchdog(threading.Thread):
+    """Last resort if Tk stops processing events with a frozen picture on top."""
+    def __init__(self):
+        super().__init__(name="ClipChimpWatchdog", daemon=True)
+        self.done = threading.Event()
+        self.beat = None
+
+    def run(self):
+        previous, missed = None, 0
+        while not self.done.wait(1):
+            beat = self.beat
+            # Count missed polls, not elapsed time across system sleep.
+            missed = missed + 1 if beat is not None and beat == previous else 0
+            previous = beat
+            if missed >= OVERLAY_STALL_SECONDS and self.beat == beat:
+                # A hung Tk thread cannot destroy its own topmost windows. Exiting
+                # just this process lets Windows reclaim all windows and hooks.
+                os._exit(1)
+
+
 class ClipChimpApp:
     def __init__(self, selftest_path: Path | None = None):
         self.root = tk.Tk()
@@ -1524,37 +1642,70 @@ class ClipChimpApp:
         self.annotator: FrameAnnotator | None = None
         self.last_drag_revision = -1
         self.pending_rect: Rect | None = None
+        self.escape_down = False
+        self.watchdog = OverlayWatchdog()
         if self.selftest:
             self.root.after(100, self.begin_selftest)
         else:
+            self.watchdog.start()
             self.hook = HookThread(); self.hook.start()
             self.tray = Tray(self.actions, self.hook.paused); self.tray.start()
             self.root.after(25, self.poll)
 
     def poll(self) -> None:
         if self.hook.failure.is_set():
-            self.report_error(RuntimeError("Could not install the global mouse hook")); self.root.destroy(); return
+            self.close_annotation()
+            self.report_error(RuntimeError("The mouse hook failed")); self.root.destroy(); return
         while not self.actions.empty():          # from the tray (its own thread)
             action = self.actions.get_nowait()
             if action == "quit":
                 self.root.destroy(); return
             if action == "open":
                 self.open_clips()
+        try:
+            self.poll_capture()
+        finally:
+            self.root.after(25, self.poll)
+
+    def poll_capture(self) -> None:
+        if self.annotator and self.annotator.recorder:
+            self.watchdog.beat = None  # the frozen frame has been withdrawn
+        elif self.watchdog.beat is not None:
+            self.watchdog.beat = time.monotonic()
+        # The selection outline never takes focus. Also allow an unfocused
+        # screenshot to be dismissed, without installing a keyboard hook.
+        active = (self.hook.dragging or self.hook.busy or self.hook.replaying_hold
+                  or self.hook.held_since is not None or self.hook.first_down is not None)
+        down = active and bool(user32.GetAsyncKeyState(win32con.VK_ESCAPE) & 0x8000)
+        escape, self.escape_down = down and not self.escape_down, down
+        if escape and not self.hook.suspended:
+            if not self.annotator:
+                self.hook.cancel_gesture()
+                self.close_annotation()
+                return
+            if not self.annotator.recorder and self.root.focus_displayof() is None:
+                self.annotator.escape()
+                return
+        if self.hook.paused.is_set() and self.hook.busy and not self.annotator:
+            self.close_annotation()
+            return
         revision, anchor, current, dragging = self.hook.drag_snapshot()
         if revision != self.last_drag_revision:
             self.last_drag_revision = revision
             if dragging and anchor and current:
+                self.watchdog.beat = time.monotonic()
                 self.outline.show(normalize_rect(anchor, current))
+            elif not self.annotator:
+                self.outline.hide()
+                self.watchdog.beat = None
         rect = self.hook.pop_completed()
         if rect:
             self.outline.hide()
-            if rect[2] - rect[0] >= 4 and rect[3] - rect[1] >= 4:
-                self.pending_rect = rect
-                self.root.after(35, self.open_pending_region)
-        if self.hook.finalize_event.is_set():
-            self.hook.finalize_event.clear()
-            if self.annotator: self.annotator.finish()
-        self.root.after(25, self.poll)
+            self.watchdog.beat = None
+            self.pending_rect = rect
+            self.root.after(35, lambda: self.open_pending_region(rect))
+        if self.hook.finalize_event.is_set() and self.annotator:
+            self.annotator.finish()
 
     def open_clips(self) -> None:
         """The tray's Open: the clips folder, or the program/folder named by \"open\" in settings.json."""
@@ -1567,13 +1718,17 @@ class ClipChimpApp:
         except Exception as exc:
             self.report_error(exc)
 
-    def open_pending_region(self) -> None:
-        rect, self.pending_rect = self.pending_rect, None
-        if rect is None or self.annotator:
+    def open_pending_region(self, rect: Rect) -> None:
+        if self.pending_rect is not rect or self.annotator:
+            return
+        self.pending_rect = None
+        if self.hook.paused.is_set():
+            self.close_annotation()
             return
         try:
             self.open_annotator(capture_region(rect), rect)
         except Exception as exc:
+            self.close_annotation()
             self.report_error(exc)
 
     def begin_selftest(self) -> None:
@@ -1584,9 +1739,11 @@ class ClipChimpApp:
             top = vy0 + max(80, (vy1 - vy0 - image.height) // 2)
             self.open_annotator(image, (left, top, left + image.width, top + image.height))
         except Exception as exc:
-            self.report_error(exc); self.root.destroy()
+            self.close_annotation()
+            self.report_error(exc)
 
     def open_annotator(self, image: Image.Image, rect: Rect) -> None:
+        self.watchdog.beat = time.monotonic()
         self.annotator = FrameAnnotator(
             self.root, image, rect, self.outline, self.finish, self.cancel,
             self.suspend_clickaway, self.update_regions, self.selftest, self.finish_recording)
@@ -1595,9 +1752,12 @@ class ClipChimpApp:
         if self.hook: self.hook.set_annotation_regions(frame, toolbar)
 
     def suspend_clickaway(self, suspended: bool) -> None:
+        self.watchdog.beat = None if suspended else time.monotonic()
         if self.hook: self.hook.suspend_clickaway(suspended)
 
     def finish(self, image: Image.Image) -> None:
+        # Never cover the desktop while waiting on storage, clipboard or an error dialog.
+        self.close_annotation()
         try:
             if self.selftest:
                 path = Path(tempfile.gettempdir()) / "ClipChimp_selftest_result.png"
@@ -1609,11 +1769,11 @@ class ClipChimpApp:
                 logging.debug("saved %s", path)
         except Exception as exc:
             self.report_error(exc)
-        self.close_annotation()
 
     def finish_recording(self, recorder: ScreenRecorder, keep: bool) -> None:
         """Record pressed again or a click away: the .mp4 is saved beside the snips and copied as a file.
         Esc: it is thrown away and the clipboard is left alone."""
+        self.close_annotation()
         try:
             if keep:
                 if recorder.error or not recorder.frames or not recorder.path.exists():
@@ -1627,16 +1787,31 @@ class ClipChimpApp:
         finally:
             try: recorder.path.unlink(missing_ok=True)      # after a save nothing is left there
             except OSError: pass
-        self.close_annotation()
 
     def cancel(self) -> None:
         self.close_annotation()
 
     def close_annotation(self) -> None:
-        if self.hook: self.hook.set_annotation_regions(None, None, False)
-        if self.annotator:
-            self.annotator.destroy(); self.annotator = None
-        self.outline.hide()
+        self.pending_rect = None
+        editor, self.annotator = self.annotator, None
+        try:
+            self.outline.hide()
+            # Construction can fail after a topmost window was shown but before
+            # the editor was assigned. Include those partial windows as well.
+            for window in self.root.winfo_children():
+                if window is not self.outline.window and isinstance(window, tk.Toplevel):
+                    window.withdraw()
+                    if not editor:
+                        window.destroy()
+            if editor:
+                editor.destroy()
+        except tk.TclError:
+            # Even a broken widget must not leave an orphaned topmost window.
+            self.root.destroy()
+            return
+        finally:
+            if self.hook: self.hook.set_annotation_regions(None, None, False)
+            self.watchdog.beat = None
         if self.selftest: self.root.destroy()
 
     @staticmethod
@@ -1644,17 +1819,20 @@ class ClipChimpApp:
         logging.error("ClipChimp error", exc_info=(type(exc), exc, exc.__traceback__))
         user32.MessageBoxW(None, str(exc), APP_NAME, 0x10)
 
-    @staticmethod
-    def report_tk_exception(exc_type, exc, traceback) -> None:
+    def report_tk_exception(self, exc_type, exc, traceback) -> None:
+        self.close_annotation()
         logging.error("Unhandled Tk callback", exc_info=(exc_type, exc, traceback))
         user32.MessageBoxW(None, str(exc), APP_NAME, 0x10)
 
     def run(self) -> None:
         try: self.root.mainloop()
         finally:
-            if self.annotator: self.annotator.abandon_recording()   # quit while recording: no half file left
-            if self.hook: self.hook.stop()
+            self.watchdog.done.set()
+            if self.hook:
+                self.hook.stop()
+                self.hook.join(2)
             if self.tray: self.tray.stop()
+            if self.annotator: self.annotator.abandon_recording()   # quit while recording: no half file left
 
 
 def acquire_mutex():
