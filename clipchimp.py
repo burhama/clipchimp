@@ -16,14 +16,20 @@ import tempfile
 import threading
 import time
 import winreg
+from concurrent.futures import Future, ThreadPoolExecutor
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageGrab, ImageTk
 import tkinter as tk
 from tkinter import colorchooser, simpledialog
+import pythoncom
 import win32api
 import win32clipboard
 import win32con
+import win32event
 import win32gui
+import winerror
+from win32com.server.exception import COMException
+from win32com.server.util import NewEnum, wrap
 
 
 APP_NAME = "ClipChimp"
@@ -32,6 +38,8 @@ DRAG_TIMEOUT = 30.0
 HOLD_TIMEOUT = 60.0
 OVERLAY_STALL_SECONDS = 10
 MUTEX_NAME = "Local\\ClipChimpCapture-0E2B49A7"
+IMAGE_DRAG_EVENT = "Local\\ClipChimp.DraggingImage.v1"
+DROPEFFECT_COPY = 1
 LOG_PATH = Path(tempfile.gettempdir()) / "clipchimp.log"
 DEBUG = bool(os.environ.get("CLIPCHIMP_DEBUG"))
 ACCEPT_INJECTED = bool(os.environ.get("CLIPCHIMP_ACCEPT_INJECTED"))
@@ -177,10 +185,11 @@ def unique_output_path(suffix: str = ".png") -> Path:
     return candidate
 
 
-def write_latest_pointer(path: Path) -> None:
+def write_latest_pointer(path: Path, data: bytes | None = None) -> None:
     """Atomically record the newest clip (path + hash) so other tools can find it reliably."""
     import hashlib, json
-    data = path.read_bytes()
+    if data is None:
+        data = path.read_bytes()
     record = {"path": str(path), "sha256": hashlib.sha256(data).hexdigest(),
               "bytes": len(data), "saved_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
     pointer = clips_directory() / "latest.json"
@@ -189,11 +198,11 @@ def write_latest_pointer(path: Path) -> None:
     os.replace(tmp, pointer)
 
 
-def set_image_clipboard(image: Image.Image, path: Path) -> None:
+def set_image_clipboard(image: Image.Image, path: Path, png: bytes | None = None) -> None:
     bmp = io.BytesIO()
     image.convert("RGB").save(bmp, "BMP")
-    png = io.BytesIO()
-    image.save(png, "PNG")
+    if png is None:
+        png = path.read_bytes()
     png_format = win32clipboard.RegisterClipboardFormat("PNG")
     last_error: Exception | None = None
     for _ in range(10):
@@ -202,7 +211,7 @@ def set_image_clipboard(image: Image.Image, path: Path) -> None:
             try:
                 win32clipboard.EmptyClipboard()
                 win32clipboard.SetClipboardData(win32con.CF_DIB, bmp.getvalue()[14:])
-                win32clipboard.SetClipboardData(png_format, png.getvalue())
+                win32clipboard.SetClipboardData(png_format, png)
                 win32clipboard.SetClipboardData(win32con.CF_UNICODETEXT, str(path))
             finally:
                 win32clipboard.CloseClipboard()
@@ -213,10 +222,96 @@ def set_image_clipboard(image: Image.Image, path: Path) -> None:
     raise RuntimeError("Could not open the Windows clipboard") from last_error
 
 
+def file_drop(path: Path) -> bytes:
+    return struct.pack("<IiiII", 20, 0, 0, 0, 1) + (str(path) + "\0\0").encode("utf-16-le")
+
+
+class DragFile:
+    """Offer the file immediately. Only a target requesting its path waits for the PNG."""
+    _com_interfaces_ = [pythoncom.IID_IDataObject]
+    _public_methods_ = ["GetData", "GetDataHere", "QueryGetData", "GetCanonicalFormatEtc",
+                        "SetData", "EnumFormatEtc", "DAdvise", "DUnadvise", "EnumDAdvise"]
+    format = (win32con.CF_HDROP, None, pythoncom.DVASPECT_CONTENT, -1, pythoncom.TYMED_HGLOBAL)
+
+    def __init__(self, saved: Future[Path]):
+        self.saved = saved
+
+    def QueryGetData(self, request):
+        fmt, _, aspect, index, medium = request
+        if (fmt != win32con.CF_HDROP or aspect != pythoncom.DVASPECT_CONTENT or index != -1
+                or not medium & pythoncom.TYMED_HGLOBAL):
+            raise COMException(hresult=winerror.DV_E_FORMATETC)
+
+    def GetData(self, request):
+        self.QueryGetData(request)
+        try:
+            path = self.saved.result()
+        except Exception:
+            raise COMException(hresult=winerror.STG_E_READFAULT) from None
+        data = pythoncom.STGMEDIUM()
+        data.set(pythoncom.TYMED_HGLOBAL, file_drop(path))
+        return data
+
+    def EnumFormatEtc(self, direction):
+        if direction != pythoncom.DATADIR_GET:
+            raise COMException(hresult=winerror.E_NOTIMPL)
+        return NewEnum([self.format], iid=pythoncom.IID_IEnumFORMATETC)
+
+    def unsupported(self, *args):
+        raise COMException(hresult=winerror.E_NOTIMPL)
+
+    GetDataHere = GetCanonicalFormatEtc = SetData = DAdvise = DUnadvise = EnumDAdvise = unsupported
+
+
+class ImageDrag:
+    _com_interfaces_ = [pythoncom.IID_IDropSource]
+    _public_methods_ = ["QueryContinueDrag", "GiveFeedback"]
+
+    def QueryContinueDrag(self, escape, keys):
+        if escape or keys & win32con.MK_RBUTTON:
+            return winerror.DRAGDROP_S_CANCEL
+        return winerror.S_OK if keys & win32con.MK_LBUTTON else winerror.DRAGDROP_S_DROP
+
+    def GiveFeedback(self, effect):
+        return winerror.DRAGDROP_S_USEDEFAULTCURSORS
+
+
+def drag_image_file(saved: Future[Path]) -> None:
+    pythoncom.OleInitialize()
+    signal = None
+    try:
+        data = wrap(DragFile(saved), pythoncom.IID_IDataObject)
+        source = wrap(ImageDrag(), pythoncom.IID_IDropSource)
+        if user32.GetAsyncKeyState(win32con.VK_LBUTTON) & 0x8000:
+            # A receiver can sample the initial press after the toolbar has vanished.
+            try:
+                signal = win32event.CreateEvent(None, True, True, IMAGE_DRAG_EVENT)
+            except win32api.error:
+                logging.debug("Drag indication unavailable")
+            pythoncom.DoDragDrop(data, source, DROPEFFECT_COPY)
+    finally:
+        if signal is not None:
+            signal.Close()
+        ctypes.windll.ole32.OleUninitialize()
+
+
+def save_png(image: Image.Image, level: int) -> Path:
+    path = unique_output_path()
+    image.save(path, "PNG", compress_level=level)
+    return path
+
+
+def publish_image(image: Image.Image, path: Path) -> None:
+    png = path.read_bytes()
+    write_latest_pointer(path, png)
+    set_image_clipboard(image, path, png)
+    logging.debug("saved %s", path)
+
+
 def set_file_clipboard(path: Path) -> None:
     """Copy a saved file the way Explorer copies one (CF_HDROP: paste it into a folder or a chat), plus its path
     as text, as a snip carries its path."""
-    drop = struct.pack("<IiiII", 20, 0, 0, 0, 1) + (str(path) + "\0\0").encode("utf-16-le")   # DROPFILES, wide
+    drop = file_drop(path)
     last_error: Exception | None = None
     for _ in range(10):
         try:
@@ -685,8 +780,8 @@ TOOLBAR_LIGHT = {"bar": "#ffffff", "border": "#d9dbe0", "ink": "#15171b", "hover
                  "press": "#e3e6ea", "chosen": "#2f6ae6", "chosen_ink": "#ffffff", "divider": "#e3e5e9",
                  "ring": "#15171b", "track": "#e3e6ea", "fill": "#2f6ae6", "knob": "#ffffff",
                  "knob_edge": "#9ea3ab", "recording": "#dc3035"}
-TOOLBAR_GROUPS = (("pen", "highlighter", "eraser"), ("rect", "ellipse", "arrow", "line"), ("text", "crop"),
-                  ("undo", "redo"), ("colour", "size"), ("record",))
+TOOLBAR_GROUPS = (("pen", "highlighter", "eraser"), ("rect", "ellipse", "arrow", "line"), ("text", "crop", "lasso"),
+                  ("undo", "redo"), ("colour", "size"), ("record",), ("drag",))
 TB_BUTTON, TB_GAP, TB_PAD, TB_GROUP_GAP = 44, 4, 8, 14     # button, gap inside a group, edge, gap between groups
 TB_RADIUS, TB_TILE_RADIUS, TB_ICON = 14, 10, 22
 TB_SWATCH, TB_SLIDER, TB_TRACK, TB_KNOB = 22, 90, 6, 16     # colour square; size slider length, track, knob
@@ -714,6 +809,8 @@ def fallback_icon(name: str, colour: str) -> Image.Image:
         draw.line((5, 6, 19, 6), fill=c, width=w); draw.line((12, 6, 12, 19), fill=c, width=w)
     elif name == "crop":
         draw.line((7, 3, 7, 17, 21, 17), fill=c, width=w); draw.line((3, 7, 17, 7, 17, 21), fill=c, width=w)
+    elif name == "lasso":
+        draw.ellipse((3, 3, 21, 15), outline=c, width=w); draw.line((7, 14, 5, 18, 9, 21), fill=c, width=w)
     elif name in ("undo", "redo"):
         if name == "undo":
             draw.arc((5, 6, 20, 20), 190, 530, fill=c, width=w); draw.line((4, 10, 8, 5, 10, 11), fill=c, width=w)
@@ -812,6 +909,27 @@ def write_cursor(image: Image.Image, hotspot: Point, path: Path) -> None:
     os.replace(tmp, path)
 
 
+def loop_mask(size: Point, loop: list[Point]) -> Image.Image:
+    """Everything a hand-drawn loop goes around, its own line included. A loop that crosses itself (an end drawn
+    past its start) keeps the overlap: ImageDraw.polygon would leave a hole there."""
+    mask = Image.new("L", size, 0)
+    draw = ImageDraw.Draw(mask)
+    rows: dict[int, list[tuple[float, int]]] = {}
+    for (x0, y0), (x1, y1) in zip(loop, loop[1:] + loop[:1]):
+        for y in range(min(y0, y1), max(y0, y1)):
+            rows.setdefault(y, []).append((x0 + (x1 - x0) * (y + 0.5 - y0) / (y1 - y0), 1 if y1 > y0 else -1))
+    for y, crossings in rows.items():
+        turns, left = 0, 0.0
+        for x, turn in sorted(crossings):
+            if not turns:
+                left = x
+            turns += turn
+            if not turns:
+                draw.line((round(left), y, round(x), y), fill=255)
+    draw.line(loop + loop[:1], fill=255)
+    return mask
+
+
 def build_tool_cursors(names) -> dict[str, str]:
     """One .cur per tool in a per-user temp folder; a tool whose cursor fails keeps the crosshair."""
     folder = Path(tempfile.gettempdir()) / "clipchimp-cursors"
@@ -834,7 +952,7 @@ def build_tool_cursors(names) -> dict[str, str]:
 
 class FrameAnnotator:
     TOOL_NAMES = ("pen", "highlighter", "eraser", "rect", "ellipse",
-                  "arrow", "line", "text", "crop")
+                  "arrow", "line", "text", "crop", "lasso")
     ALL_ICONS = TOOL_NAMES + ("undo", "redo")
 
     def __init__(self, owner: tk.Tk, image: Image.Image, screen_rect: Rect,
@@ -870,6 +988,8 @@ class FrameAnnotator:
         self.theme = windows_theme()
         self.pointer: Point | None = None        # the image pixel under the pointer (for the eraser ring)
         self.placing: dict | None = None         # a typed text still following the pointer, not yet dropped
+        self.loop: list[Point] | None = None     # the lasso loop while it is being drawn
+        self.picked: dict | None = None          # what the lasso holds (see pick); self.layer is always the whole drawing
 
         self.frame = tk.Toplevel(owner)
         self.frame.overrideredirect(True)
@@ -916,7 +1036,7 @@ class FrameAnnotator:
         items, dividers, pos = {}, [], TB_PAD
         for index, group in enumerate(TOOLBAR_GROUPS):
             for name in group:
-                length = TB_SLIDER if name == "size" else TB_BUTTON
+                length = TB_SLIDER if name == "size" else 82 if name == "drag" else TB_BUTTON
                 items[name] = (pos, TB_PAD, pos + length, TB_PAD + TB_BUTTON)
                 pos += length + TB_GAP
             pos -= TB_GAP
@@ -960,9 +1080,18 @@ class FrameAnnotator:
                 tile = theme["press"] if self.tb_press == name else theme["chosen"]
             if name == "record" and self.recorder:
                 tile = theme["recording"]                # recording: a red tile until pressed again
+            if name == "drag" and not self.recorder:
+                tile = theme["chosen"] if self.tb_hover != name else theme["ink"]
             if tile and name != "size" and not self.toolbar_inert(name):
                 d.rounded_rectangle((x0, y0, x1 - 1, y1 - 1), TB_TILE_RADIUS * R, fill=tile)
-            if name == "colour" and self.toolbar_inert(name):
+            if name == "drag":
+                ink = theme["divider"] if self.recorder else theme["bar"] if self.tb_hover == name else theme["chosen_ink"]
+                for x in (13, 20):
+                    for y in (-8, 0, 8):
+                        px, py = x0 + x * R, cy + y * R
+                        d.ellipse((px-2*R, py-2*R, px+2*R, py+2*R), fill=ink)
+                d.text((x0 + 51*R, cy), "Drag", fill=ink, font=self.get_font(16*R), anchor="mm")
+            elif name == "colour" and self.toolbar_inert(name):
                 pass                                     # erasing: colour means nothing, the slot shows the eraser
             elif name == "colour":
                 r = TB_SWATCH / 2 * R
@@ -981,7 +1110,7 @@ class FrameAnnotator:
         img = img.resize((W, H), Image.Resampling.LANCZOS)
         img.putalpha(img.getchannel("A").point(lambda a: 255 if a >= 128 else 0))
         for name, (x0, y0, x1, y1) in self.toolbar_items.items():
-            if name == "size" or (name == "colour" and not self.toolbar_inert(name)):
+            if name in ("size", "drag") or (name == "colour" and not self.toolbar_inert(name)):
                 continue
             ink = theme["chosen_ink"] if name == self.tool or (name == "record" and self.recorder) else theme["ink"]
             icon = load_icon("eraser" if name == "colour" else name, ink, TB_ICON)
@@ -1029,6 +1158,9 @@ class FrameAnnotator:
         name = self.toolbar_hit(event.x, event.y)
         if not name:
             return
+        if name == "drag":
+            self.finish(drag=True)
+            return
         self.tb_press = name
         if name == "size":
             self.tb_drag = True; self.set_size_from(event.x)
@@ -1055,6 +1187,7 @@ class FrameAnnotator:
     def choose_tool(self, name: str) -> None:
         if self.placing:
             self.drop_text()                     # picking any tool drops the floating text where it is
+        self.let_go()
         self.tool = name                         # each tool keeps its own size (self.sizes)
         self.set_cursor()
         self.update_selected()
@@ -1135,12 +1268,14 @@ class FrameAnnotator:
             return
         if self.placing:                         # the floating text is not placed yet: undo just drops it
             self.placing = None; self.refresh(); return
+        if self.let_go():                        # in the middle of a lasso drag: only that drag is called off
+            return
         if self.history:
             self.future.append(self.state())
             self.restore(self.history.pop())
 
     def redo(self) -> None:
-        if self.future and not self.placing and not self.recorder:
+        if self.future and not self.placing and not self.recorder and not self.let_go():
             self.history.append(self.state())
             self.restore(self.future.pop())
 
@@ -1159,11 +1294,13 @@ class FrameAnnotator:
         self.canvas.create_image(0, 0, image=self.photo, anchor="nw")
         self.draw_overlays()
 
-    # ---------- overlays: the eraser ring and the floating text (canvas items, never in the image) ----------
+    # ---------- overlays: the eraser ring, the floating text and the lasso (canvas items, never in the image) ----------
     def draw_overlays(self) -> None:
         self.canvas.delete("overlay")
         if self.placing:
             self.draw_floating_text()
+        elif self.loop or self.picked:
+            self.draw_lasso()
         elif self.tool == "eraser" and self.pointer and not self.moving:
             # exactly what one dab of the eraser clears: a circle 3 × size across (see draw_freehand)
             r = max(1, self.size) * 1.5 * self.zoom
@@ -1206,6 +1343,9 @@ class FrameAnnotator:
         self.pointer = point
         if self.tool == "eraser":
             self.draw_overlays()
+        elif self.picked and not self.moving:    # over what the lasso holds: the move cursor
+            if self.holds(point): self.canvas.configure(cursor="fleur")
+            else: self.set_cursor()
 
     def pointer_left(self, _event) -> None:
         self.pointer = None
@@ -1234,6 +1374,8 @@ class FrameAnnotator:
             self.stop_recording(keep=False)
         elif self.placing:
             self.placing = None; self.refresh()          # only the floating text goes; the clip stays open
+        elif self.loop or self.picked:
+            self.let_go()                                # only the lasso's loop goes; the clip stays open
         else:
             self.cancel()
 
@@ -1246,6 +1388,92 @@ class FrameAnnotator:
         if 0 <= event.x and 0 <= event.y and x < self.base.width and y < self.base.height:
             return x, y
         return None
+
+    def nearest(self, event) -> Point:
+        """Like point(), but a pointer outside the clip counts as the clip's nearest pixel."""
+        x, y = self.to_image(event)
+        return min(self.base.width - 1, max(0, x)), min(self.base.height - 1, max(0, y))
+
+    # ---------- lasso: loop around drawn marks, then drag inside the loop to move them ----------
+    # It lifts pixels of the drawing only, never the screenshot. What it holds stays lifted ("rest" = the drawing
+    # without it) until let_go(), so moving it again never picks up a mark it passed over.
+    def pick(self, loop: list[Point]) -> dict | None:
+        """What the loop goes around, or None if nothing is drawn there."""
+        mask = loop_mask(self.layer.size, loop)
+        box = mask.getbbox()
+        mask = mask.crop(box)
+        piece = Image.new("RGBA", mask.size, (0, 0, 0, 0))
+        piece.paste(self.layer.crop(box), mask=mask)
+        if not piece.getchannel("A").getbbox():
+            return None
+        rest = self.layer.copy()
+        rest.paste((0, 0, 0, 0), box, mask)
+        return {"loop": loop, "home": box[:2], "pos": box[:2], "mask": mask, "piece": piece, "rest": rest}
+
+    def holds(self, point: Point | None) -> bool:
+        if not self.picked or not point:
+            return False
+        x, y = point[0] - self.picked["pos"][0], point[1] - self.picked["pos"][1]
+        mask = self.picked["mask"]
+        return 0 <= x < mask.width and 0 <= y < mask.height and mask.getpixel((x, y)) > 0
+
+    def let_go(self) -> bool:
+        """Drop the loop; the drawing stays as it is. True if that called off a loop or move still in progress."""
+        if not self.loop and not self.picked:
+            return False
+        busy = self.start is not None
+        self.loop = self.picked = self.start = None
+        self.set_cursor()
+        self.refresh()
+        return busy
+
+    def lasso_press(self, point: Point) -> None:
+        self.start = point
+        if self.holds(point):
+            p, sprite = self.picked, self.picked["piece"]
+            if self.zoom != 1.0:
+                size = (max(1, round(sprite.width * self.zoom)), max(1, round(sprite.height * self.zoom)))
+                sprite = sprite.resize(size, Image.Resampling.NEAREST if self.zoom > 1 else Image.Resampling.BILINEAR)
+            p["from"], p["photo"] = p["pos"], ImageTk.PhotoImage(sprite)
+            self.refresh(Image.alpha_composite(self.base, p["rest"]))
+        else:
+            self.picked, self.loop = None, [point]
+            self.set_cursor()
+            self.draw_overlays()
+
+    def lasso_move(self, point: Point) -> None:
+        if self.loop:
+            if point != self.loop[-1]:
+                self.loop.append(point)
+        else:
+            (x, y), p = self.picked["from"], self.picked
+            p["pos"] = (x + point[0] - self.start[0], y + point[1] - self.start[1])
+        self.draw_overlays()
+
+    def lasso_release(self, point: Point) -> None:
+        self.lasso_move(point)
+        if self.loop:
+            self.picked, self.loop = self.pick(self.loop), None
+        elif self.picked["pos"] != self.picked["from"]:
+            self.checkpoint()                    # one move is one undo
+            moved = Image.new("RGBA", self.layer.size, (0, 0, 0, 0))
+            moved.paste(self.picked["piece"], self.picked["pos"])
+            self.layer = Image.alpha_composite(self.picked["rest"], moved)
+
+    def draw_lasso(self) -> None:
+        z, p = self.zoom, self.picked
+        dx = dy = 0
+        path = self.loop
+        if p:
+            dx, dy = p["pos"][0] - p["home"][0], p["pos"][1] - p["home"][1]
+            path = p["loop"] + p["loop"][:1]
+            if self.start:                       # being moved: the piece rides on top of the rest
+                self.canvas.create_image(round(p["pos"][0] * z), round(p["pos"][1] * z), image=p["photo"],
+                                         anchor="nw", tags="overlay")
+        if len(path) > 1:
+            line = [v for x, y in path for v in ((x + dx + 0.5) * z, (y + dy + 0.5) * z)]
+            self.canvas.create_line(*line, fill="#ffffff", width=1, tags="overlay")
+            self.canvas.create_line(*line, fill=TOOLBAR_DARK["chosen"], width=1, dash=(4, 3), tags="overlay")
 
     # ---------- zoom (wheel) and move (right button) ----------
     def zoom_limits(self) -> tuple[float, float]:
@@ -1315,6 +1543,9 @@ class FrameAnnotator:
                 self.frame.focus_force()                        # so Enter / arrows / Esc reach it
                 self.draw_overlays()
             return
+        if self.tool == "lasso":
+            self.lasso_press(point)
+            return
         self.checkpoint()
         self.start = self.last = point
         if self.tool == "eraser":                # a single click rubs out exactly the ring shown
@@ -1324,6 +1555,9 @@ class FrameAnnotator:
         point = self.point(event)
         if point is not None:
             self.pointer = point                 # the eraser ring rides along while rubbing out
+        if self.start and self.tool == "lasso":
+            self.lasso_move(self.nearest(event))
+            return
         if not self.start or point is None:
             return
         if self.tool in ("pen", "highlighter", "eraser"):
@@ -1338,9 +1572,10 @@ class FrameAnnotator:
             self.refresh()
             return
         if point is None:
-            x, y = self.to_image(event)
-            point = (min(self.base.width - 1, max(0, x)), min(self.base.height - 1, max(0, y)))
-        if self.tool in ("rect", "ellipse", "arrow", "line"):
+            point = self.nearest(event)
+        if self.tool == "lasso":
+            self.lasso_release(point)
+        elif self.tool in ("rect", "ellipse", "arrow", "line"):
             self.draw_shape(self.layer, self.tool, self.start, point)
         elif self.tool == "crop":
             x0, x1 = sorted((self.start[0], point[0])); y0, y1 = sorted((self.start[1], point[1]))
@@ -1467,11 +1702,11 @@ class FrameAnnotator:
             exclude_from_capture(window, False)
         self.excluded = []
 
-    def finish(self) -> None:
+    def finish(self, *, drag: bool = False) -> None:
         if self.recorder:                        # a click away while recording saves the recording, no picture
             self.stop_recording(keep=True); return
         self.drop_text()                         # a floating text is saved where it floats, never lost
-        self.on_finish(self.composite())
+        self.on_finish(self.composite(), drag=drag)
 
     def cancel(self) -> None:
         self.on_cancel()
@@ -1755,7 +1990,7 @@ class ClipChimpApp:
         self.watchdog.beat = None if suspended else time.monotonic()
         if self.hook: self.hook.suspend_clickaway(suspended)
 
-    def finish(self, image: Image.Image) -> None:
+    def finish(self, image: Image.Image, *, drag: bool = False) -> None:
         # Never cover the desktop while waiting on storage, clipboard or an error dialog.
         self.close_annotation()
         try:
@@ -1763,10 +1998,14 @@ class ClipChimpApp:
                 path = Path(tempfile.gettempdir()) / "ClipChimp_selftest_result.png"
                 image.save(path, "PNG")
                 print(f"SELFTEST PASS: {path}", flush=True)
+            elif drag:
+                with ThreadPoolExecutor(max_workers=1) as worker:
+                    saved = worker.submit(save_png, image, 1)
+                    published = worker.submit(lambda: publish_image(image, saved.result()))
+                    drag_image_file(saved)
+                    published.result()
             else:
-                path = unique_output_path(); image.save(path, "PNG"); write_latest_pointer(path)
-                set_image_clipboard(image, path)
-                logging.debug("saved %s", path)
+                publish_image(image, save_png(image, 6))
         except Exception as exc:
             self.report_error(exc)
 

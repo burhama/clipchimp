@@ -20,6 +20,8 @@ Open source. A totally 100% unique video clipping app that nobody has ever thoug
 
 ![Step 3: the toolbar: pen, marker, eraser, box, circle, arrow, line, text, crop, undo, redo, colour, size, record](docs/step-3.gif)
 
+**Lasso** a drawing, or part of it, to move it.
+
 ### 4. Scroll to zoom. Right-drag to move.
 
 ![Step 4: scroll to zoom the snip; hold the right button and drag to move it](docs/step-4.gif)
@@ -31,6 +33,8 @@ Open source. A totally 100% unique video clipping app that nobody has ever thoug
 ### 6. Click outside. Saved in **Pictures › ClipChimp** and copied.
 
 ![Step 6: click outside: saved and copied](docs/step-6.gif)
+
+Or hold **Drag** and drop it in another app.
 
 ### 7. Press record. Press again to stop.
 
